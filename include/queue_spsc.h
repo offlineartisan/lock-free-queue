@@ -118,13 +118,17 @@ public:
 
     enum : std::size_t {
         elem_max = (std::numeric_limits<ei_t>::max)() + 1, // 255 + 1
+        cache_line_size = 64,
     };
 
 protected:
     T block_[elem_max];
 
-    std::atomic<ti_t> rd_ { 0 }; // read index
-    std::atomic<ti_t> wt_ { 0 }; // write index
+    alignas(cache_line_size) std::atomic<ti_t> rd_ { 0 }; // read index
+    ti_t cached_wt_ { 0 };                                // consumer-private write cache
+
+    alignas(cache_line_size) std::atomic<ti_t> wt_ { 0 }; // write index
+    ti_t cached_rd_ { 0 };                                // producer-private read cache
 
     constexpr static ei_t index_of(ti_t index) noexcept {
         return static_cast<ei_t>(index);
@@ -139,22 +143,31 @@ public:
     }
 
     bool push(T const & val) {
-        auto id_wt = index_of(wt_.load(std::memory_order_relaxed));
-        if (id_wt == index_of(rd_.load(std::memory_order_acquire) - 1)) {
-            return false; // full
+        auto cur_wt = wt_.load(std::memory_order_relaxed);
+        auto id_wt  = index_of(cur_wt);
+        auto nxt_id = index_of(cur_wt + 1);
+        if (nxt_id == index_of(cached_rd_)) {
+            cached_rd_ = rd_.load(std::memory_order_acquire);
+            if (nxt_id == index_of(cached_rd_)) {
+                return false; // full
+            }
         }
         block_[id_wt] = val;
-        wt_.fetch_add(1, std::memory_order_release);
+        wt_.store(cur_wt + 1, std::memory_order_release);
         return true;
     }
 
     std::tuple<T, bool> pop() {
-        auto id_rd = index_of(rd_.load(std::memory_order_relaxed));
-        if (id_rd == index_of(wt_.load(std::memory_order_acquire))) {
-            return {}; // empty
+        auto cur_rd = rd_.load(std::memory_order_relaxed);
+        auto id_rd  = index_of(cur_rd);
+        if (id_rd == index_of(cached_wt_)) {
+            cached_wt_ = wt_.load(std::memory_order_acquire);
+            if (id_rd == index_of(cached_wt_)) {
+                return {}; // empty
+            }
         }
         auto ret = std::make_tuple(block_[id_rd], true);
-        rd_.fetch_add(1, std::memory_order_release);
+        rd_.store(cur_rd + 1, std::memory_order_release);
         return ret;
     }
 };
